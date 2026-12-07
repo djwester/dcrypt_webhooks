@@ -95,6 +95,8 @@ def test_missing_callback_header(client, auth, api_mod):
         "http://",
         "/relative/path",
         "http://[::1",
+        "http://h:abc",
+        "http://h:99999",
     ],
 )
 def test_invalid_callback_urls_are_rejected(client, auth, api_mod, url):
@@ -106,3 +108,22 @@ def test_invalid_callback_urls_are_rejected(client, auth, api_mod, url):
     assert res.status_code == 400
     assert res.json()["detail"].startswith("Invalid callback URL")
     assert api_mod.TEAM_TOKENS["team-alpha"]["remaining"] == start
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "HTTP://receiver.test/hook",
+        "https://user:pass@receiver.test:8080/x?y=1",
+        "http://127.0.0.1:9000/hook",
+        "http://192.168.1.5:8000/hook",
+        "http://[::1]:80/hook",
+    ],
+)
+def test_valid_callback_urls_are_accepted(client, auth, api_mod, monkeypatch, url):
+    no_chaos(monkeypatch)
+    headers, _ = auth()
+
+    res = pull(client, headers, callback=url)
+
+    assert res.status_code != 400

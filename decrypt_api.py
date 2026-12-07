@@ -274,6 +274,11 @@ def parse_callback(url):
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise HTTPException(status_code=400, detail=INVALID_CALLBACK)
 
+    try:
+        _ = parts.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail=INVALID_CALLBACK) from None
+
     return url
 
 
