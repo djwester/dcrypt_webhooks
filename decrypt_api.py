@@ -19,6 +19,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from fastapi import FastAPI, Header, HTTPException
@@ -258,6 +259,24 @@ def validate_token(team: str, token: str, require_remaining: bool = True) -> dic
     return token_data
 
 
+INVALID_CALLBACK = "Invalid callback URL: must be http or https and include a host"
+
+
+def parse_callback(url):
+    if not url:
+        raise HTTPException(status_code=400, detail="Missing callback header")
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=INVALID_CALLBACK) from None
+
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise HTTPException(status_code=400, detail=INVALID_CALLBACK)
+
+    return url
+
+
 # -------------------------------------------------------------
 # Chaos
 # -------------------------------------------------------------
@@ -390,9 +409,14 @@ async def issue_token(team: str = Header(None)):
 # Fragment (chaos lives here)
 # -------------------------------------------------------------
 @app.get("/fragment")
-async def get_fragment(team: str = Header(None), token: str = Header(None)):
+async def get_fragment(
+    team: str = Header(None),
+    token: str = Header(None),
+    callback: str = Header(None),
+):
     """Return a random fragment, or whatever chaos decides to return instead."""
     token_data = validate_token(team, token)
+    parse_callback(callback)
     token_data["remaining"] -= 1
 
     chaos_result = await chaos_roll(team)

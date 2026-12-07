@@ -74,3 +74,35 @@ def test_successful_call_refreshes_idle_timer(client, auth, api_mod, monkeypatch
     before = api_mod.TEAM_TOKENS["team-alpha"]["timestamp"]
     pull(client, headers)
     assert api_mod.TEAM_TOKENS["team-alpha"]["timestamp"] > before
+
+
+def test_missing_callback_header(client, auth, api_mod):
+    headers, _ = auth()
+    start = api_mod.TEAM_TOKENS["team-alpha"]["remaining"]
+
+    res = client.get("/fragment", headers=headers)
+
+    assert res.status_code == 400
+    assert res.json()["detail"] == "Missing callback header"
+    assert api_mod.TEAM_TOKENS["team-alpha"]["remaining"] == start
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://receiver.test/hook",
+        "not a url",
+        "http://",
+        "/relative/path",
+        "http://[::1",
+    ],
+)
+def test_invalid_callback_urls_are_rejected(client, auth, api_mod, url):
+    headers, _ = auth()
+    start = api_mod.TEAM_TOKENS["team-alpha"]["remaining"]
+
+    res = pull(client, headers, callback=url)
+
+    assert res.status_code == 400
+    assert res.json()["detail"].startswith("Invalid callback URL")
+    assert api_mod.TEAM_TOKENS["team-alpha"]["remaining"] == start
