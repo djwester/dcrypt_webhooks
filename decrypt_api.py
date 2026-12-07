@@ -21,10 +21,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,6 +54,9 @@ CHAOS_RATE = _env_float("CHAOS_RATE", 0.55)
 CLEANUP_INTERVAL = _env_int("CLEANUP_INTERVAL", 60)
 SNAPSHOT_INTERVAL = _env_int("SNAPSHOT_INTERVAL", 15)
 STATE_FILE = os.getenv("STATE_FILE")  # unset = no persistence
+CALLBACK_DELAY = (1.0, 2.0)
+CALLBACK_TIMEOUT = 5.0
+MAX_PENDING_CALLBACKS = 200
 
 PLACEHOLDER_TEXT = (
     "Set the NARRATIVE TEXT environment variable to the narrative you want teams "
@@ -95,6 +99,8 @@ TEAM_DATA: dict[str, dict] = {}
 CHAOS_EVENTS: dict[str, list] = {}
 COMPLETED_TEAMS: set[str] = set()
 RECENT_CHAOS: deque = deque(maxlen=30)  # feeds the dashboard ticker
+PENDING_CALLBACKS: set = set()
+HTTP_CLIENT = None
 
 
 def current_time() -> float:
@@ -200,15 +206,18 @@ async def housekeeping() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global HTTP_CLIENT
     if USING_PLACEHOLDER:
         print("[config] NARRATIVE_TEXT is unset — serving the placeholder narrative")
     print(f"[config] narrative={len(WORDS)} words fingerprint={TEXT_FINGERPRINT}")
     load_state()
+    HTTP_CLIENT = httpx.AsyncClient(timeout=CALLBACK_TIMEOUT, follow_redirects=False)
     task = asyncio.create_task(housekeeping())
     try:
         yield
     finally:
         task.cancel()
+        await HTTP_CLIENT.aclose()
         save_state()
 
 
@@ -372,6 +381,28 @@ async def chaos_roll(team: str):
     return None
 
 
+async def send_callback(url: str, request_id: str, content: str) -> None:
+    try:
+        await HTTP_CLIENT.post(
+            url,
+            content=content,
+            headers={"Content-Type": "application/json", "X-Request-Id": request_id},
+        )
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        print(f"[callback] {request_id} to {url} failed: {exc}")
+
+
+async def deliver_callback(url: str, request_id: str, content: str, wait: float) -> None:
+    await asyncio.sleep(wait)
+    await send_callback(url, request_id, content)
+
+
+def schedule_callback(url: str, request_id: str, content: str, wait: float) -> None:
+    task = asyncio.create_task(deliver_callback(url, request_id, content, wait))
+    PENDING_CALLBACKS.add(task)
+    task.add_done_callback(PENDING_CALLBACKS.discard)
+
+
 # -------------------------------------------------------------
 # Auth
 # -------------------------------------------------------------
@@ -419,18 +450,17 @@ async def get_fragment(
     token: str = Header(None),
     callback: str = Header(None),
 ):
-    """Return a random fragment, or whatever chaos decides to return instead."""
+    """Accept a fragment request and deliver the word to the callback."""
     token_data = validate_token(team, token)
-    parse_callback(callback)
+    url = parse_callback(callback)
     token_data["remaining"] -= 1
 
-    chaos_result = await chaos_roll(team)
-    if chaos_result is not None:
-        return chaos_result
-
+    request_id = str(uuid.uuid4())
     fragment = random.choice(FRAGMENTS)
     mark_seen(team, [fragment["position"]])
-    return fragment
+    content = json.dumps({"request_id": request_id, **fragment})
+    schedule_callback(url, request_id, content, random.uniform(*CALLBACK_DELAY))
+    return JSONResponse({"request_id": request_id, "status": "accepted"}, status_code=202)
 
 
 # -------------------------------------------------------------

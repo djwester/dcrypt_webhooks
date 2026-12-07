@@ -5,6 +5,7 @@ before `decrypt_api` is imported. pytest loads this conftest before collecting
 any test module, which makes this the right place to do it.
 """
 
+import asyncio
 import importlib.util
 import os
 from pathlib import Path
@@ -22,6 +23,9 @@ os.environ["NARRATIVE_TEXT"] = NARRATIVE
 os.environ.pop("STATE_FILE", None)
 
 import decrypt_api as api  # noqa: E402
+
+DEFAULT_CALLBACK_DELAY = api.CALLBACK_DELAY
+REAL_SEND_CALLBACK = api.send_callback
 
 
 @pytest.fixture(scope="session")
@@ -47,6 +51,18 @@ def clean_state():
     wipe()
     yield
     wipe()
+
+
+@pytest.fixture(autouse=True)
+def callbacks(monkeypatch):
+    sent = []
+
+    async def fake_send(url, request_id, content):
+        sent.append({"url": url, "request_id": request_id, "content": content})
+
+    monkeypatch.setattr(api, "send_callback", fake_send)
+    monkeypatch.setattr(api, "CALLBACK_DELAY", (0.0, 0.0))
+    return sent
 
 
 @pytest.fixture
@@ -85,6 +101,24 @@ DEFAULT_CALLBACK = "http://receiver.test/hook"
 
 def pull(client, headers, callback=DEFAULT_CALLBACK):
     return client.get("/fragment", headers={**headers, "callback": callback})
+
+
+async def _drain():
+    await asyncio.gather(*list(api.PENDING_CALLBACKS), return_exceptions=True)
+
+
+def drain(client):
+    client.portal.call(_drain)
+
+
+def capture_waits(monkeypatch):
+    waits = []
+    monkeypatch.setattr(
+        api,
+        "schedule_callback",
+        lambda url, request_id, content, wait: waits.append(wait),
+    )
+    return waits
 
 
 def force_chaos(monkeypatch, kind, *, fragment_index=0):
