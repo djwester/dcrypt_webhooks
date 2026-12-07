@@ -1,6 +1,6 @@
 """The /status telemetry endpoint and idle eviction."""
 
-from conftest import force_chaos, no_chaos
+from conftest import force_chaos, no_chaos, pull
 
 TEAM_KEYS = {
     "team", "unique_seen", "requests_ok", "submissions", "remaining", "max",
@@ -44,8 +44,8 @@ def test_progress_is_reported(client, auth, api_mod, monkeypatch):
     headers, _ = auth()
     monkeypatch.setattr(api_mod.random, "choice", lambda seq: api_mod.FRAGMENTS[2])
 
-    client.get("/fragment", headers=headers)
-    client.get("/fragment", headers=headers)
+    pull(client, headers)
+    pull(client, headers)
 
     team = client.get("/status").json()["teams"][0]
     assert team["unique_seen"] == 1      # same word twice
@@ -71,7 +71,7 @@ def test_a_request_resets_idle_seconds(client, auth, api_mod, monkeypatch):
     headers, _ = auth()
     api_mod.TEAM_TOKENS["team-alpha"]["timestamp"] -= 300
 
-    client.get("/fragment", headers=headers)
+    pull(client, headers)
 
     assert client.get("/status").json()["teams"][0]["idle_seconds"] < 5
 
@@ -80,7 +80,7 @@ def test_chaos_totals_aggregate_across_teams(client, api_mod, monkeypatch):
     force_chaos(monkeypatch, "empty_response")
     for team in ("one", "two"):
         token = client.post("/auth", headers={"team": team}).json()["token"]
-        client.get("/fragment", headers={"team": team, "token": token})
+        pull(client, {"team": team, "token": token})
 
     body = client.get("/status").json()
     assert body["total_chaos"] == 2
@@ -95,7 +95,7 @@ def test_recent_chaos_is_newest_first(client, auth, api_mod, monkeypatch):
     headers, _ = auth()
 
     for _ in range(3):
-        client.get("/fragment", headers=headers)
+        pull(client, headers)
 
     events = client.get("/status").json()["recent_chaos"]
     assert len(events) == 3

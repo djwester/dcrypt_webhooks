@@ -80,6 +80,13 @@ def fully_covered(api_mod):
     return _cover
 
 
+DEFAULT_CALLBACK = "http://receiver.test/hook"
+
+
+def pull(client, headers, callback=DEFAULT_CALLBACK):
+    return client.get("/fragment", headers={**headers, "callback": callback})
+
+
 def force_chaos(monkeypatch, kind, *, fragment_index=0):
     """Pin the RNG so a specific chaos event fires with no real sleeping."""
     monkeypatch.setattr(api.random, "random", lambda: 0.0)
