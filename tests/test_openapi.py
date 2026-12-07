@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 from fastapi.routing import APIRoute
+from conftest import pull
 
 SPEC_PATH = Path(__file__).resolve().parent.parent / "openapi.yaml"
 
@@ -119,7 +120,7 @@ def test_validate_success_matches_spec(client, auth, spec, fully_covered, narrat
 def test_fragment_schema_matches_a_real_fragment(client, auth, spec, api_mod, monkeypatch):
     monkeypatch.setattr(api_mod, "CHAOS_RATE", 0.0)
     headers, _ = auth()
-    body = client.get("/fragment", headers=headers).json()
+    body = pull(client, headers).json()
 
     fragment = resolve(spec, "#/components/schemas/Fragment")
     assert set(body) == set(fragment["required"])
