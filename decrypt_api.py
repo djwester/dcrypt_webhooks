@@ -119,6 +119,7 @@ COMPLETED_TEAMS: set[str] = set()
 RECENT_CHAOS: deque = deque(maxlen=30)  # feeds the dashboard ticker
 PENDING_CALLBACKS: set = set()
 HTTP_CLIENT = None
+ACKS_IN_FLIGHT = 0
 
 
 def current_time() -> float:
@@ -471,16 +472,21 @@ async def get_fragment(
     callback: str = Header(None),
 ):
     """Accept a fragment request and deliver the word to the callback."""
+    global ACKS_IN_FLIGHT
     token_data = validate_token(team, token)
     url = parse_callback(callback)
-    if len(PENDING_CALLBACKS) >= MAX_PENDING_CALLBACKS:
+    if len(PENDING_CALLBACKS) + ACKS_IN_FLIGHT >= MAX_PENDING_CALLBACKS:
         raise HTTPException(
             status_code=503,
             detail="Too many callbacks in flight. Try again shortly.",
         )
     token_data["remaining"] -= 1
 
-    override = await apply_ack_chaos(team)
+    ACKS_IN_FLIGHT += 1
+    try:
+        override = await apply_ack_chaos(team)
+    finally:
+        ACKS_IN_FLIGHT -= 1
     request_id = str(uuid.uuid4())
     kind = roll_callback_chaos(team)
     wait, content = build_callback(team, request_id, kind)

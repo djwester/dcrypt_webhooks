@@ -1,9 +1,11 @@
 """The real sender, failure handling, the in-flight cap and shutdown."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import httpx
 from fastapi.testclient import TestClient
 
-from conftest import REAL_SEND_CALLBACK, drain, no_chaos, pull
+from conftest import REAL_SEND_CALLBACK, drain, force_chaos, no_chaos, pull
 
 
 def use_real_sender(monkeypatch, api_mod, handler):
@@ -89,3 +91,26 @@ def test_shutdown_cancels_pending_callbacks_before_closing_the_client(api_mod, m
 
     assert observed == {"pending": 1, "client_closed": False}
     assert len(api_mod.PENDING_CALLBACKS) == 0
+
+
+def test_cap_counts_requests_still_in_their_ack_delay(client, auth, api_mod, monkeypatch):
+    force_chaos(monkeypatch, ack="delay")
+    monkeypatch.setattr(api_mod.random, "uniform", lambda a, b: 0.3)
+    monkeypatch.setattr(api_mod, "MAX_PENDING_CALLBACKS", 1)
+    monkeypatch.setattr(api_mod, "CALLBACK_DELAY", (60.0, 60.0))
+    headers, _ = auth()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(pull, client, headers) for _ in range(2)]
+        statuses = sorted(future.result().status_code for future in futures)
+
+    assert statuses == [202, 503]
+
+
+def test_error_code_ack_releases_its_cap_slot(client, auth, api_mod, monkeypatch):
+    force_chaos(monkeypatch, ack="error_code")
+    headers, _ = auth()
+
+    pull(client, headers)
+
+    assert api_mod.ACKS_IN_FLIGHT == 0
