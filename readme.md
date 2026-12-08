@@ -38,7 +38,7 @@ Three endpoints, one loop:
 
 ```
 POST /auth       →  register a team, get a token and a request quota
-GET  /fragment   →  spend one unit of quota, maybe receive one word
+GET  /fragment   →  spend one unit of quota; the word is POSTed to your callback
 POST /validate   →  submit the reassembled narrative
 ```
 
@@ -47,10 +47,15 @@ POST /validate   →  submit the reassembled narrative
 curl -X POST https://dcrypt.run/auth -H "team: bit-shifters"
 # {"token":"3f2b9c14-...","team":"bit-shifters","remaining":20}
 
-# 2. Collect (this is the part that fights back)
+# 2. Request a word. The reply is only an acknowledgement...
 curl https://dcrypt.run/fragment \
-  -H "team: bit-shifters" -H "token: 3f2b9c14-..."
-# {"word":"microservices","position":4}
+  -H "team: bit-shifters" -H "token: 3f2b9c14-..." \
+  -H "callback: https://abc123.ngrok.app/hook"
+# {"request_id":"7d1f5c0e-...","status":"accepted"}
+#
+# ...and a second or two later the word arrives at your callback:
+# POST /hook   X-Request-Id: 7d1f5c0e-...
+# {"request_id":"7d1f5c0e-...","word":"microservices","position":4}
 
 # 3. Submit, once you have every word
 curl -X POST https://dcrypt.run/validate \
@@ -66,7 +71,7 @@ guessing game. The difficulty is entirely in **surviving the transport**.
 
 A token starts with 20 requests. Every `/fragment` call spends one **whether or
 not it returns anything useful** — a 500, an empty body, a garbled word all
-cost the same as a clean fragment. When the quota runs out, call `/auth` again
+cost the same as a clean fragment. A rejected callback header costs nothing, and a callback your server never receives costs the same as one it does. When the quota runs out, call `/auth` again
 for a fresh token; progress is preserved across re-authentication. Re-auths are
 counted and displayed, so grinding is visible.
 
@@ -87,23 +92,29 @@ until request 880.
 
 ## The chaos catalogue
 
-Roughly 55% of `/fragment` calls misbehave. Twelve events, all of them things
+Roughly 55% of acknowledgements and 55% of callbacks misbehave, rolled independently. Twelve events, all of them things
 that happen to real distributed systems:
 
 | Event | What the client sees |
 |---|---|
-| `delay` | The real fragment, 0.5–5s late |
-| `slow_burst` | The real fragment after several stacked pauses |
-| `token_drain` | The real fragment, and 1–3 extra quota silently gone |
-| `malformed_json` | `200 OK`, `Content-Type: application/json`, truncated body |
-| `broken_json` | `200 OK`, body that was never JSON |
-| `html_injection` | `200 OK`, an HTML error page labelled as JSON |
-| `empty_response` | `200 OK` with `{}` |
-| `error_code` | `418`, `429`, `500` or `504` |
-| `duplicate_fragment` | `{"fragments": [x, x]}` — a completely different shape |
-| `out_of_order` | A genuine fragment, but always from the tail of the text |
-| `reverse_text` | A fragment whose `word` is reversed |
-| `unicode_garble` | A fragment whose `word` has junk appended |
+| `delay` | The callback arrives 0.5–2.5s late, scaled up to 2x the longer a team has been running; the acknowledgement can stall for the same range |
+| `slow_burst` | Callback only: the real fragment after several stacked pauses |
+| `token_drain` | Callback only: the real fragment, and 1–3 extra quota silently gone |
+| `malformed_json` | A truncated body that will not parse (acknowledgement: `200 OK`; callback: the `POST` body) |
+| `broken_json` | A body that was never JSON (acknowledgement and callback) |
+| `html_injection` | An HTML error page labelled as JSON (acknowledgement and callback) |
+| `empty_response` | `{}` (acknowledgement: `200 OK`; callback: the `POST` body) |
+| `error_code` | Acknowledgement only: `418`, `429`, `500` or `504`, and no callback follows |
+| `duplicate_fragment` | Callback only: `{"request_id": ..., "fragments": [x, x]}`, a completely different shape |
+| `out_of_order` | Callback only: a genuine fragment, but always from the tail of the text |
+| `reverse_text` | Callback only: a fragment whose `word` is reversed |
+| `unicode_garble` | Callback only: a fragment whose `word` has junk appended |
+
+Unless noted, an event describes what arrives at your callback. If the
+acknowledgement is unreadable, correlate the callback by its `X-Request-Id`
+header. Callbacks are never retried and your server's reply is ignored. The URL
+may be a private address, so a team on the event network can receive callbacks
+without a tunnel.
 
 Delays scale with how long a team has been running, up to 2×, so the system
 gets *worse* under sustained load — which is the point.
@@ -146,7 +157,7 @@ documentation cannot quietly drift from the code.
 | Endpoint | Purpose |
 |---|---|
 | `POST /auth` | Register a team; issue or reuse a token |
-| `GET /fragment` | Pull one word. Chaos lives here |
+| `GET /fragment` | Request one word, delivered to your callback. Chaos lives here |
 | `POST /validate` | Submit the reassembled narrative |
 | `GET /status` | Live scoreboard data (public, read-only) |
 | `GET /health` | Liveness probe |
@@ -245,7 +256,7 @@ and a live final.
 |---|---|---|
 | `NARRATIVE_TEXT` | placeholder | **The narrative teams must reassemble.** Whitespace is normalised |
 | `TOKEN_LIMIT` | `20` | Requests per token |
-| `CHAOS_RATE` | `0.55` | Probability a `/fragment` call misbehaves (`0`–`1`) |
+| `CHAOS_RATE` | `0.55` | Probability that each acknowledgement, and separately each callback, misbehaves (`0`–`1`) |
 | `IDLE_TIMEOUT` | `1800` | Seconds before an inactive team is evicted |
 | `ACTIVE_LIMIT` | `150` | Maximum concurrent teams |
 | `STATE_FILE` | unset | Path for state snapshots. Unset disables persistence |
@@ -337,7 +348,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-210 tests, roughly a second to run. They cover:
+251 tests, roughly a second to run. They cover:
 
 - **Auth** — name validation (including the XSS and blank-name payloads that
   the rules exist to block), token reuse, re-auth preserving progress, the
@@ -346,6 +357,10 @@ pytest
   seeded RNG: what it returns, that it costs quota, and whether it credits
   coverage. `test_catalogue_matches_implementation` fails if a thirteenth is
   added without documenting it.
+- **Callbacks** — the acknowledgement shape and its chaos
+  ([`test_ack.py`](tests/test_ack.py)), callback header validation and the
+  in-flight cap ([`test_callback.py`](tests/test_callback.py)), and delivery
+  itself ([`test_delivery.py`](tests/test_delivery.py)).
 - **Scoring** — the coverage gate, that being told "not yet" is free but a real
   attempt costs, normalisation across case and punctuation, and that word
   order still matters.
@@ -406,6 +421,12 @@ was watching the scoreboard, and a read endpoint quietly mutated state.
 `out_of_order` and `duplicate_fragment` hand over genuine, correctly-positioned
 data — awkwardly shaped, but true. Refusing to count them would punish teams
 for parsing them correctly.
+
+**Callbacks make the client a server.** Teams must now run a receiver, either
+behind a tunnel or on a LAN address the server can reach. Delivery happens
+in-process and is never retried. Coverage is credited when the callback is
+scheduled, not when it lands, so scoring does not depend on a team's receiver.
+A cap of 200 in-flight callbacks bounds server load.
 
 **There is no per-team secret.** A team could authenticate as another team and
 drain their quota. This is a deliberate non-goal: the threat model is a room of

@@ -406,10 +406,13 @@ footer {
 <span class="k">curl</span> -X POST https://dcrypt.run/auth -H <span class="k">"team: your-team"</span>
 <span class="c"># {"token":"3f2b9c14-...","team":"your-team","remaining":20}</span>
 
-<span class="c"># 2. Collect one word at a time. This is the part that fights back.</span>
+<span class="c"># 2. Request one word. The reply is only an acknowledgement.</span>
 <span class="k">curl</span> https://dcrypt.run/fragment \
-  -H <span class="k">"team: your-team"</span> -H <span class="k">"token: 3f2b9c14-..."</span>
-<span class="c"># {"word":"lorem","position":4}</span>
+  -H <span class="k">"team: your-team"</span> -H <span class="k">"token: 3f2b9c14-..."</span> \
+  -H <span class="k">"callback: https://abc123.ngrok.app/hook"</span>
+<span class="c"># {"request_id":"7d1f5c0e-...","status":"accepted"}</span>
+<span class="c"># A second or two later, the word is POSTed to your callback:</span>
+<span class="c"># {"request_id":"7d1f5c0e-...","word":"lorem","position":4}</span>
 
 <span class="c"># 3. Submit once you have every word</span>
 <span class="k">curl</span> -X POST https://dcrypt.run/validate \
@@ -423,10 +426,15 @@ footer {
   paperwork — pick a team name and start.
 </p>
 
+<p>
+  Your callback needs a URL our server can reach: a tunnel such as ngrok, or a
+  LAN address on the event network. Callbacks are never retried.
+</p>
+
 <h2>The API lies to you</h2>
 
 <p>
-  Roughly <strong>55% of fragment requests misbehave</strong>, across twelve
+  Roughly <strong>55% of acknowledgements and 55% of callbacks misbehave</strong>, across twelve
   failure modes. All of them are things that happen to real distributed systems,
   just compressed into a single afternoon.
 </p>
@@ -437,18 +445,18 @@ footer {
     <tr><th>Event</th><th>What your client sees</th><th>Word usable?</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>delay</code></td><td>The real fragment, 0.5–5s late</td><td class="counts">Yes</td></tr>
-    <tr><td><code>slow_burst</code></td><td>The real fragment, after several stacked pauses</td><td class="counts">Yes</td></tr>
-    <tr><td><code>token_drain</code></td><td>The real fragment, and 1–3 extra quota silently gone</td><td class="counts">Yes</td></tr>
-    <tr><td><code>out_of_order</code></td><td>A genuine fragment, but always from the tail of the text</td><td class="counts">Yes</td></tr>
-    <tr><td><code>duplicate_fragment</code></td><td><code>{"fragments":[x,x]}</code> — a different shape entirely</td><td class="counts">Yes</td></tr>
-    <tr><td><code>malformed_json</code></td><td><code>200 OK</code>, labelled JSON, truncated body</td><td class="counts-no">No</td></tr>
-    <tr><td><code>broken_json</code></td><td><code>200 OK</code>, a body that was never JSON</td><td class="counts-no">No</td></tr>
-    <tr><td><code>html_injection</code></td><td><code>200 OK</code>, an HTML error page labelled as JSON</td><td class="counts-no">No</td></tr>
-    <tr><td><code>empty_response</code></td><td><code>200 OK</code> with <code>{}</code></td><td class="counts-no">No</td></tr>
-    <tr><td><code>error_code</code></td><td><code>418</code>, <code>429</code>, <code>500</code> or <code>504</code></td><td class="counts-no">No</td></tr>
-    <tr><td><code>reverse_text</code></td><td>A fragment whose word is reversed</td><td class="counts-no">Corrupt</td></tr>
-    <tr><td><code>unicode_garble</code></td><td>A fragment whose word has junk appended</td><td class="counts-no">Corrupt</td></tr>
+    <tr><td><code>delay</code></td><td>The callback arrives 0.5–2.5s late; the acknowledgement can stall too</td><td class="counts">Yes</td></tr>
+    <tr><td><code>slow_burst</code></td><td>Callback only: the real fragment, after several stacked pauses</td><td class="counts">Yes</td></tr>
+    <tr><td><code>token_drain</code></td><td>Callback only: the real fragment, and 1–3 extra quota silently gone</td><td class="counts">Yes</td></tr>
+    <tr><td><code>out_of_order</code></td><td>Callback only: a genuine fragment, but always from the tail of the text</td><td class="counts">Yes</td></tr>
+    <tr><td><code>duplicate_fragment</code></td><td>Callback only: <code>{"request_id":...,"fragments":[x,x]}</code>, a different shape entirely</td><td class="counts">Yes</td></tr>
+    <tr><td><code>malformed_json</code></td><td>A truncated body that will not parse (acknowledgement: <code>200 OK</code>; callback: the <code>POST</code> body)</td><td class="counts-no">No</td></tr>
+    <tr><td><code>broken_json</code></td><td>A body that was never JSON (acknowledgement and callback)</td><td class="counts-no">No</td></tr>
+    <tr><td><code>html_injection</code></td><td>An HTML error page labelled as JSON (acknowledgement and callback)</td><td class="counts-no">No</td></tr>
+    <tr><td><code>empty_response</code></td><td><code>{}</code> (acknowledgement: <code>200 OK</code>; callback: the <code>POST</code> body)</td><td class="counts-no">No</td></tr>
+    <tr><td><code>error_code</code></td><td>Acknowledgement only: <code>418</code>, <code>429</code>, <code>500</code> or <code>504</code>, and no callback follows</td><td class="counts-no">No</td></tr>
+    <tr><td><code>reverse_text</code></td><td>Callback only: a fragment whose word is reversed</td><td class="counts-no">Corrupt</td></tr>
+    <tr><td><code>unicode_garble</code></td><td>Callback only: a fragment whose word has junk appended</td><td class="counts-no">Corrupt</td></tr>
   </tbody>
 </table>
 </div>
