@@ -19,11 +19,13 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -52,6 +54,9 @@ CHAOS_RATE = _env_float("CHAOS_RATE", 0.55)
 CLEANUP_INTERVAL = _env_int("CLEANUP_INTERVAL", 60)
 SNAPSHOT_INTERVAL = _env_int("SNAPSHOT_INTERVAL", 15)
 STATE_FILE = os.getenv("STATE_FILE")  # unset = no persistence
+CALLBACK_DELAY = (1.0, 2.0)
+CALLBACK_TIMEOUT = 5.0
+MAX_PENDING_CALLBACKS = 200
 
 PLACEHOLDER_TEXT = (
     "Set the NARRATIVE TEXT environment variable to the narrative you want teams "
@@ -86,6 +91,24 @@ CHAOS_TYPES = [
     "out_of_order",
 ]
 
+ACK_CHAOS_TYPES = [
+    "delay",
+    "malformed_json",
+    "broken_json",
+    "error_code",
+    "empty_response",
+    "html_injection",
+]
+
+CALLBACK_CHAOS_TYPES = [kind for kind in CHAOS_TYPES if kind != "error_code"]
+
+RAW_BODIES = {
+    "malformed_json": '{"word": "spl1t", "pos":',
+    "broken_json": "{not valid json at all",
+    "html_injection": "<html><body><h1>Error</h1></body></html>",
+    "empty_response": "{}",
+}
+
 # -------------------------------------------------------------
 # State stores
 # -------------------------------------------------------------
@@ -94,6 +117,9 @@ TEAM_DATA: dict[str, dict] = {}
 CHAOS_EVENTS: dict[str, list] = {}
 COMPLETED_TEAMS: set[str] = set()
 RECENT_CHAOS: deque = deque(maxlen=30)  # feeds the dashboard ticker
+PENDING_CALLBACKS: set = set()
+HTTP_CLIENT = None
+ACKS_IN_FLIGHT = 0
 
 
 def current_time() -> float:
@@ -199,16 +225,24 @@ async def housekeeping() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global HTTP_CLIENT
     if USING_PLACEHOLDER:
         print("[config] NARRATIVE_TEXT is unset — serving the placeholder narrative")
     print(f"[config] narrative={len(WORDS)} words fingerprint={TEXT_FINGERPRINT}")
     load_state()
+    HTTP_CLIENT = httpx.AsyncClient(
+        timeout=CALLBACK_TIMEOUT,
+        follow_redirects=False,
+        limits=httpx.Limits(max_connections=MAX_PENDING_CALLBACKS),
+    )
     task = asyncio.create_task(housekeeping())
     try:
         yield
     finally:
         task.cancel()
+        await cancel_pending_callbacks()
         save_state()
+        await HTTP_CLIENT.aclose()
 
 
 app = FastAPI(title="Decrypt the Narrative API", lifespan=lifespan)
@@ -258,94 +292,149 @@ def validate_token(team: str, token: str, require_remaining: bool = True) -> dic
     return token_data
 
 
+INVALID_CALLBACK = "Invalid callback URL: must be http or https and include a host"
+
+
+def parse_callback(url):
+    if not url:
+        raise HTTPException(status_code=400, detail="Missing callback header")
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=INVALID_CALLBACK) from None
+
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise HTTPException(status_code=400, detail=INVALID_CALLBACK)
+
+    try:
+        _ = parts.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail=INVALID_CALLBACK) from None
+
+    return url
+
+
 # -------------------------------------------------------------
 # Chaos
 # -------------------------------------------------------------
-async def chaos_roll(team: str):
-    """Inject controlled chaos into /fragment requests.
+def chaos_scale(team: str) -> float:
+    elapsed_minutes = (current_time() - team_record(team)["start_time"]) / 60
+    return min(1 + (elapsed_minutes * 0.1), 2.0)
 
-    Returns a response body to send back, or None to fall through to a normal
-    fragment (which is what the purely time- and quota-based events do).
-    """
+
+def roll_chaos(team: str, pool: list):
     if random.random() >= CHAOS_RATE:
         return None
 
-    chaos_type = random.choice(CHAOS_TYPES)
+    chaos_type = random.choice(pool)
     event = {"ts": current_time(), "type": chaos_type, "team": team}
     CHAOS_EVENTS.setdefault(team, []).append({"ts": event["ts"], "type": chaos_type})
     RECENT_CHAOS.append(event)
+    return chaos_type
 
-    elapsed_minutes = (current_time() - team_record(team)["start_time"]) / 60
-    scale = min(1 + (elapsed_minutes * 0.1), 2.0)
 
-    # --- Delay ---
-    if chaos_type == "delay":
-        await asyncio.sleep(random.uniform(0.5, 2.5) * scale)
-        return None
+def roll_callback_chaos(team: str):
+    return roll_chaos(team, CALLBACK_CHAOS_TYPES)
 
-    # --- Malformed JSON ---
-    if chaos_type == "malformed_json":
-        return PlainTextResponse('{"word": "spl1t", "pos":', media_type="application/json")
 
-    # --- Broken JSON ---
-    if chaos_type == "broken_json":
-        return PlainTextResponse("{not valid json at all", media_type="application/json")
+def roll_ack_chaos(team: str):
+    return roll_chaos(team, ACK_CHAOS_TYPES)
 
-    # --- Error Code ---
-    if chaos_type == "error_code":
+
+def drain_quota(team: str) -> None:
+    token_data = TEAM_TOKENS.get(team)
+    if token_data:
+        token_data["remaining"] = max(0, token_data["remaining"] - random.randint(1, 3))
+
+
+def callback_fragment(team: str, kind) -> dict:
+    pool = FRAGMENTS[-10:] if kind == "out_of_order" else FRAGMENTS
+    frag = dict(random.choice(pool))
+
+    if kind == "reverse_text":
+        frag["word"] = frag["word"][::-1]
+        return frag
+
+    if kind == "unicode_garble":
+        frag["word"] = frag["word"] + random.choice(["μΩλ", "Ʃ∂∆", "☠️"])
+        return frag
+
+    mark_seen(team, [frag["position"]])
+    if kind == "duplicate_fragment":
+        return {"fragments": [frag, frag]}
+    return frag
+
+
+def callback_content(team: str, request_id: str, kind) -> str:
+    if kind in RAW_BODIES:
+        return RAW_BODIES[kind]
+    return json.dumps({"request_id": request_id, **callback_fragment(team, kind)})
+
+
+def build_callback(team: str, request_id: str, kind) -> tuple:
+    wait = random.uniform(*CALLBACK_DELAY)
+    if kind == "delay":
+        wait += random.uniform(0.5, 2.5) * chaos_scale(team)
+    elif kind == "slow_burst":
+        wait += sum(random.uniform(0.3, 1.0) for _ in range(random.randint(3, 6)))
+    elif kind == "token_drain":
+        drain_quota(team)
+    return wait, callback_content(team, request_id, kind)
+
+
+async def apply_ack_chaos(team: str):
+    kind = roll_ack_chaos(team)
+
+    if kind == "delay":
+        await asyncio.sleep(random.uniform(0.5, 2.5) * chaos_scale(team))
+    elif kind == "error_code":
         raise HTTPException(
             status_code=random.choice([418, 429, 500, 504]),
             detail="Chaos error event triggered",
         )
-
-    # --- Duplicate Fragment (the word itself is genuine, so it counts) ---
-    if chaos_type == "duplicate_fragment":
-        frag = random.choice(FRAGMENTS)
-        mark_seen(team, [frag["position"]])
-        return {"fragments": [frag, frag]}
-
-    # --- Empty Response ---
-    if chaos_type == "empty_response":
-        return {}
-
-    # --- HTML Injection ---
-    if chaos_type == "html_injection":
-        return PlainTextResponse(
-            "<html><body><h1>Error</h1></body></html>", media_type="application/json"
-        )
-
-    # --- Slow Burst ---
-    if chaos_type == "slow_burst":
-        for _ in range(random.randint(3, 6)):
-            await asyncio.sleep(random.uniform(0.3, 1.0))
-        return None
-
-    # --- Token Drain ---
-    if chaos_type == "token_drain":
-        token_data = TEAM_TOKENS.get(team)
-        if token_data:
-            token_data["remaining"] = max(0, token_data["remaining"] - random.randint(1, 3))
-        return None
-
-    # --- Reverse Text (corrupted, so it does not count as seen) ---
-    if chaos_type == "reverse_text":
-        frag = dict(random.choice(FRAGMENTS))
-        frag["word"] = frag["word"][::-1]
-        return frag
-
-    # --- Unicode Garble (corrupted, so it does not count as seen) ---
-    if chaos_type == "unicode_garble":
-        frag = dict(random.choice(FRAGMENTS))
-        frag["word"] = frag["word"] + random.choice(["μΩλ", "Ʃ∂∆", "☠️"])
-        return frag
-
-    # --- Out of Order (genuine word from the tail of the text) ---
-    if chaos_type == "out_of_order":
-        frag = random.choice(FRAGMENTS[-10:])
-        mark_seen(team, [frag["position"]])
-        return frag
+    elif kind in RAW_BODIES:
+        return PlainTextResponse(RAW_BODIES[kind], media_type="application/json")
 
     return None
+
+
+async def post_callback(url: str, request_id: str, content: str) -> None:
+    async with HTTP_CLIENT.stream(
+        "POST",
+        url,
+        content=content,
+        headers={"Content-Type": "application/json", "X-Request-Id": request_id},
+    ):
+        pass
+
+
+async def send_callback(url: str, request_id: str, content: str) -> None:
+    try:
+        await asyncio.wait_for(
+            post_callback(url, request_id, content),
+            timeout=CALLBACK_TIMEOUT,
+        )
+    except (asyncio.TimeoutError, httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+        print(f"[callback] {request_id} to {url} failed: {exc!r}")
+
+
+async def deliver_callback(url: str, request_id: str, content: str, wait: float) -> None:
+    await asyncio.sleep(wait)
+    await send_callback(url, request_id, content)
+
+
+def schedule_callback(url: str, request_id: str, content: str, wait: float) -> None:
+    task = asyncio.create_task(deliver_callback(url, request_id, content, wait))
+    PENDING_CALLBACKS.add(task)
+    task.add_done_callback(PENDING_CALLBACKS.discard)
+
+
+async def cancel_pending_callbacks() -> None:
+    pending = list(PENDING_CALLBACKS)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 # -------------------------------------------------------------
@@ -390,18 +479,35 @@ async def issue_token(team: str = Header(None)):
 # Fragment (chaos lives here)
 # -------------------------------------------------------------
 @app.get("/fragment")
-async def get_fragment(team: str = Header(None), token: str = Header(None)):
-    """Return a random fragment, or whatever chaos decides to return instead."""
+async def get_fragment(
+    team: str = Header(None),
+    token: str = Header(None),
+    callback: str = Header(None),
+):
+    """Accept a fragment request and deliver the word to the callback."""
+    global ACKS_IN_FLIGHT
     token_data = validate_token(team, token)
+    url = parse_callback(callback)
+    if len(PENDING_CALLBACKS) + ACKS_IN_FLIGHT >= MAX_PENDING_CALLBACKS:
+        raise HTTPException(
+            status_code=503,
+            detail="Too many callbacks in flight. Try again shortly.",
+        )
     token_data["remaining"] -= 1
 
-    chaos_result = await chaos_roll(team)
-    if chaos_result is not None:
-        return chaos_result
+    ACKS_IN_FLIGHT += 1
+    try:
+        override = await apply_ack_chaos(team)
+    finally:
+        ACKS_IN_FLIGHT -= 1
+    request_id = str(uuid.uuid4())
+    kind = roll_callback_chaos(team)
+    wait, content = build_callback(team, request_id, kind)
+    schedule_callback(url, request_id, content, wait)
 
-    fragment = random.choice(FRAGMENTS)
-    mark_seen(team, [fragment["position"]])
-    return fragment
+    if override is not None:
+        return override
+    return JSONResponse({"request_id": request_id, "status": "accepted"}, status_code=202)
 
 
 # -------------------------------------------------------------

@@ -10,8 +10,10 @@ info:
     **The rules of the game**
 
     1. `POST /auth` with a `team` header to get a token and a request quota.
-    2. `GET /fragment` with `team` + `token` headers to pull one word. Roughly
-       half of these calls misbehave on purpose.
+    2. `GET /fragment` with `team`, `token` and `callback` headers to request
+       one word. You get a `202` straight away; a second or two later the word
+       is `POST`ed to your callback URL. Roughly half of the acknowledgements
+       and half of the callbacks misbehave on purpose.
     3. When you have seen every distinct word, `POST /validate` with your
        reconstructed sentence.
 
@@ -106,31 +108,40 @@ paths:
   /fragment:
     get:
       tags: [Challenge]
-      summary: Return a random fragment, or whatever chaos decides instead
+      summary: Request a random fragment, delivered later to your callback
       description: |
-        Pull one word of the narrative. **Every call costs one unit of quota,
-        including the ones chaos ruins.**
+        Request one word of the narrative. The response is only an
+        acknowledgement; the word itself is `POST`ed to the URL in your
+        `callback` header one to two seconds later, with an `X-Request-Id`
+        header matching the `request_id` in the acknowledgement. **Every call
+        costs one unit of quota, including the ones chaos ruins.**
 
-        **Chaos events** fire on roughly 55% of calls. The full catalogue:
+        **Chaos events** fire on roughly 55% of acknowledgements and,
+        separately, on roughly 55% of callbacks. Because the two rolls are independent, roughly 80% of requests meet some chaos at the default rate (1 - 0.45 x 0.45 is about 0.8), and an `error_code` acknowledgement skips the callback roll. Unless noted, a row describes
+        what arrives at your callback. The acknowledgement can suffer `delay`,
+        `malformed_json`, `broken_json`, `html_injection`, `empty_response` and
+        `error_code`. `error_code` only happens on the acknowledgement, and no
+        callback follows it. The full catalogue:
 
         | Event | What you get |
         |---|---|
-        | `delay` | The real fragment, 0.5–5s late |
-        | `slow_burst` | The real fragment after several stacked pauses |
-        | `token_drain` | The real fragment, minus an extra 1–3 quota |
-        | `malformed_json` | `200` with a truncated body that will not parse |
-        | `broken_json` | `200` with a body that was never JSON |
-        | `html_injection` | `200` with an HTML error page, `Content-Type: application/json` |
-        | `empty_response` | `200` with `{}` |
-        | `error_code` | `418`, `429`, `500` or `504` |
-        | `duplicate_fragment` | `{"fragments": [x, x]}` — a different shape entirely |
-        | `out_of_order` | A genuine fragment, but from the tail of the text |
-        | `reverse_text` | A fragment whose `word` is reversed |
-        | `unicode_garble` | A fragment whose `word` has junk appended |
+        | `delay` | The callback arrives 0.5–2.5s late, scaled up to 2x the longer you run; the acknowledgement can stall for the same range |
+        | `slow_burst` | Callback only: the real fragment after several stacked pauses |
+        | `token_drain` | Callback only: the real fragment, minus an extra 1–3 quota |
+        | `malformed_json` | A truncated body that will not parse (acknowledgement: `200`; callback: the `POST` body) |
+        | `broken_json` | A body that was never JSON (acknowledgement and callback) |
+        | `html_injection` | An HTML error page labelled as JSON (acknowledgement and callback) |
+        | `empty_response` | `{}` (acknowledgement: `200`; callback: the `POST` body) |
+        | `error_code` | Acknowledgement only: `418`, `429`, `500` or `504`, and no callback follows |
+        | `duplicate_fragment` | Callback only: `{"request_id": ..., "fragments": [x, x]}`, a different shape entirely |
+        | `out_of_order` | Callback only: a genuine fragment, but from the tail of the text |
+        | `reverse_text` | Callback only: a fragment whose `word` is reversed |
+        | `unicode_garble` | Callback only: a fragment whose `word` has junk appended |
 
         **Which responses actually count**
 
-        Only words that reach you *intact* advance your coverage. `delay`,
+        Only words that reach you *intact* via the callback advance your
+        coverage. `delay`,
         `slow_burst`, `token_drain`, `duplicate_fragment` and `out_of_order`
         deliver genuine words, so they count. `reverse_text` and
         `unicode_garble` are corrupted, so they do not — and neither does any
@@ -139,49 +150,52 @@ paths:
         **Hints**
         - Do not trust the status code. Do not trust `Content-Type`. Parse
           defensively and check the shape of what you got.
-        - The response may be a single fragment object *or* a `fragments`
+        - The callback body may be a single fragment object *or* a `fragments`
           array. Handle both.
+        - If the acknowledgement is unreadable, correlate the callback by its
+          `X-Request-Id` header.
         - Delays scale up the longer your team has been running.
       parameters:
         - $ref: "#/components/parameters/TeamHeader"
         - $ref: "#/components/parameters/TokenHeader"
-      responses:
-        "200":
+        - name: callback
+          in: header
+          required: true
+          schema: { type: string, format: uri }
           description: |
-            A fragment, a differently-shaped payload, or something that is not
-            valid JSON at all despite the content type.
+            Where the fragment will be `POST`ed. Must be `http` or `https` and
+            include a host. A rejected value costs no quota.
+          example: https://abc123.ngrok.app/hook
+      responses:
+        "202":
+          description: Accepted. The fragment will arrive at your callback.
           content:
             application/json:
-              schema:
-                oneOf:
-                  - $ref: "#/components/schemas/Fragment"
-                  - type: object
-                    title: Duplicated fragments
-                    properties:
-                      fragments:
-                        type: array
-                        items: { $ref: "#/components/schemas/Fragment" }
-                  - type: object
-                    title: Empty or unparseable
-                    description: |
-                      `{}`, a truncated JSON string, or an HTML document. Not
-                      every 200 from this endpoint is JSON.
-              examples:
-                fragment:
-                  value: { word: lorem, position: 4 }
-                duplicate:
-                  value:
-                    fragments:
-                      - { word: ipsum, position: 31 }
-                      - { word: ipsum, position: 31 }
-                empty:
-                  value: {}
+              schema: { $ref: "#/components/schemas/AckResponse" }
+              example:
+                request_id: 7d1f5c0e-2b3a-4c8e-9f10-5a6b7c8d9e01
+                status: accepted
+        "200":
+          description: |
+            A chaos-damaged acknowledgement: `{}`, truncated JSON, or an HTML
+            document served as JSON. The body may not be JSON at all. The
+            callback is still sent.
+          content:
+            application/json:
+              schema: {}
+              example: {}
         "400":
-          description: Missing `team` or `token` header
+          description: Missing `team`, `token` or `callback` header, or an invalid callback URL
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
-              example: { detail: Missing team or token header }
+              examples:
+                auth:
+                  value: { detail: Missing team or token header }
+                callback:
+                  value: { detail: Missing callback header }
+                invalid:
+                  value: { detail: "Invalid callback URL: must be http or https and include a host" }
         "401":
           description: No active token for this team, or the token went idle
           content:
@@ -226,6 +240,47 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
               example: { detail: Chaos error event triggered }
+        "503":
+          description: Too many callbacks in flight. No quota was spent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { detail: Too many callbacks in flight. Try again shortly. }
+      callbacks:
+        fragmentDelivery:
+          "{$request.header.callback}":
+            post:
+              summary: The fragment, delivered to your callback URL
+              description: |
+                Sent one to two seconds after the acknowledgement. Chaos can
+                corrupt the body, delay it, or change its shape. Any response
+                you return is ignored, and there are no retries.
+              parameters:
+                - name: X-Request-Id
+                  in: header
+                  required: true
+                  schema: { type: string, format: uuid }
+              requestBody:
+                required: true
+                description: |
+                  Usually a single fragment. Chaos can instead send the
+                  duplicated shape below, `{}`, or a body that is not JSON.
+                content:
+                  application/json:
+                    schema:
+                      oneOf:
+                        - $ref: "#/components/schemas/CallbackFragment"
+                        - type: object
+                          title: Duplicated fragments
+                          required: [request_id, fragments]
+                          properties:
+                            request_id: { type: string, format: uuid }
+                            fragments:
+                              type: array
+                              items: { $ref: "#/components/schemas/Fragment" }
+              responses:
+                "200":
+                  description: Ignored
 
   /validate:
     post:
@@ -420,6 +475,28 @@ components:
           minimum: 0
           description: Zero-based index of this word in the narrative
 
+    AckResponse:
+      type: object
+      title: Acknowledgement
+      required: [request_id, status]
+      properties:
+        request_id: { type: string, format: uuid }
+        status: { type: string, enum: [accepted] }
+
+    CallbackFragment:
+      type: object
+      title: Callback fragment
+      required: [request_id, word, position]
+      properties:
+        request_id: { type: string, format: uuid }
+        word:
+          type: string
+          description: One word of the narrative. May be corrupted by chaos.
+        position:
+          type: integer
+          minimum: 0
+          description: Zero-based index of this word in the narrative
+
     TeamStatus:
       type: object
       title: Team status
@@ -432,7 +509,7 @@ components:
           description: Distinct words delivered intact — this is the progress metric
         requests_ok:
           type: integer
-          description: Fragment calls that returned a usable word
+          description: Requests whose callback carried a genuine word (counted when the callback is scheduled)
         submissions:
           type: integer
           description: Scored `/validate` attempts

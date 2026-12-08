@@ -5,6 +5,7 @@ before `decrypt_api` is imported. pytest loads this conftest before collecting
 any test module, which makes this the right place to do it.
 """
 
+import asyncio
 import importlib.util
 import os
 from pathlib import Path
@@ -22,6 +23,9 @@ os.environ["NARRATIVE_TEXT"] = NARRATIVE
 os.environ.pop("STATE_FILE", None)
 
 import decrypt_api as api  # noqa: E402
+
+DEFAULT_CALLBACK_DELAY = api.CALLBACK_DELAY
+REAL_SEND_CALLBACK = api.send_callback
 
 
 @pytest.fixture(scope="session")
@@ -47,6 +51,18 @@ def clean_state():
     wipe()
     yield
     wipe()
+
+
+@pytest.fixture(autouse=True)
+def callbacks(monkeypatch):
+    sent = []
+
+    async def fake_send(url, request_id, content):
+        sent.append({"url": url, "request_id": request_id, "content": content})
+
+    monkeypatch.setattr(api, "send_callback", fake_send)
+    monkeypatch.setattr(api, "CALLBACK_DELAY", (0.0, 0.0))
+    return sent
 
 
 @pytest.fixture
@@ -80,20 +96,53 @@ def fully_covered(api_mod):
     return _cover
 
 
-def force_chaos(monkeypatch, kind, *, fragment_index=0):
-    """Pin the RNG so a specific chaos event fires with no real sleeping."""
+DEFAULT_CALLBACK = "http://receiver.test/hook"
+
+
+def pull(client, headers, callback=DEFAULT_CALLBACK):
+    return client.get("/fragment", headers={**headers, "callback": callback})
+
+
+async def _drain():
+    results = await asyncio.gather(*list(api.PENDING_CALLBACKS), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
+def drain(client):
+    client.portal.call(_drain)
+
+
+def capture_waits(monkeypatch):
+    waits = []
+    monkeypatch.setattr(
+        api,
+        "schedule_callback",
+        lambda url, request_id, content, wait: waits.append(wait),
+    )
+    return waits
+
+
+def force_chaos(monkeypatch, kind=None, *, ack=None, fragment_index=0):
     monkeypatch.setattr(api.random, "random", lambda: 0.0)
     monkeypatch.setattr(api.random, "uniform", lambda a, b: 0.0)
     monkeypatch.setattr(api.random, "randint", lambda a, b: a)
 
     def choice(seq):
-        if seq is api.CHAOS_TYPES:
+        if seq is api.CALLBACK_CHAOS_TYPES:
             return kind
+        if seq is api.ACK_CHAOS_TYPES:
+            return ack
         if seq is api.FRAGMENTS:
             return api.FRAGMENTS[fragment_index]
         return seq[0]
 
     monkeypatch.setattr(api.random, "choice", choice)
+    if kind is None:
+        monkeypatch.setattr(api, "roll_callback_chaos", lambda team: None)
+    if ack is None:
+        monkeypatch.setattr(api, "roll_ack_chaos", lambda team: None)
 
 
 def no_chaos(monkeypatch):
