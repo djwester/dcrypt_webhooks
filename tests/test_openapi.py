@@ -4,12 +4,13 @@ The spec is hand-written and served verbatim, which means nothing stops it
 falling out of step with the code. These tests are that "nothing".
 """
 
+import json
 from pathlib import Path
 
 import pytest
 import yaml
 from fastapi.routing import APIRoute
-from conftest import pull
+from conftest import drain, no_chaos, pull
 
 SPEC_PATH = Path(__file__).resolve().parent.parent / "openapi.yaml"
 
@@ -117,13 +118,24 @@ def test_validate_success_matches_spec(client, auth, spec, fully_covered, narrat
     assert set(body) == required_fields(spec, "/validate", "post")
 
 
-def test_fragment_schema_matches_a_real_fragment(client, auth, spec, api_mod, monkeypatch):
-    monkeypatch.setattr(api_mod, "CHAOS_RATE", 0.0)
+def test_ack_schema_matches_a_real_ack(client, auth, spec, monkeypatch):
+    no_chaos(monkeypatch)
     headers, _ = auth()
     body = pull(client, headers).json()
 
-    fragment = resolve(spec, "#/components/schemas/Fragment")
-    assert set(body) == set(fragment["required"])
+    ack = resolve(spec, "#/components/schemas/AckResponse")
+    assert set(body) == set(ack["required"])
+
+
+def test_callback_schema_matches_a_real_callback(client, auth, spec, callbacks, monkeypatch):
+    no_chaos(monkeypatch)
+    headers, _ = auth()
+    pull(client, headers)
+    drain(client)
+    body = json.loads(callbacks[0]["content"])
+
+    callback = resolve(spec, "#/components/schemas/CallbackFragment")
+    assert set(body) == set(callback["required"])
 
 
 def test_recent_chaos_enum_is_complete(spec, api_mod):
@@ -147,7 +159,7 @@ def test_documented_error_codes_are_reachable(spec):
         code for code in spec["paths"]["/fragment"]["get"]["responses"]
         if code.isdigit() and int(code) >= 418
     }
-    assert documented == {"418", "429", "500", "504"}
+    assert documented == {"418", "429", "500", "503", "504"}
 
 
 def test_every_ref_resolves(spec):
@@ -176,14 +188,17 @@ def test_all_operations_are_described_and_tagged(spec):
             assert "200" in op["responses"], f"{method.upper()} {path} documents no success"
 
 
-def test_challenge_endpoints_document_their_auth_headers(spec):
-    for path in ("/fragment", "/validate"):
-        method = "get" if path == "/fragment" else "post"
+def test_challenge_endpoints_document_their_headers(spec):
+    expected = {
+        ("/fragment", "get"): {"team", "token", "callback"},
+        ("/validate", "post"): {"team", "token"},
+    }
+    for (path, method), headers in expected.items():
         names = set()
         for param in spec["paths"][path][method]["parameters"]:
             param = resolve(spec, param["$ref"]) if "$ref" in param else param
             names.add(param["name"])
-        assert names == {"team", "token"}, path
+        assert names == headers, path
 
 
 def test_spec_never_contains_the_narrative(spec, api_mod, narrative):
