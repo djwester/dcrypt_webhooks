@@ -435,7 +435,7 @@ footer {
 
 <p>
   Roughly <strong>55% of acknowledgements and 55% of callbacks misbehave</strong>, across twelve
-  failure modes. All of them are things that happen to real distributed systems,
+  failure modes. Because the two rolls are independent, roughly 80% of requests meet some chaos at the default rate (1 &minus; 0.45 &times; 0.45 is about 0.8), and an <code>error_code</code> acknowledgement skips the callback roll. All of them are things that happen to real distributed systems,
   just compressed into a single afternoon.
 </p>
 
@@ -445,7 +445,7 @@ footer {
     <tr><th>Event</th><th>What your client sees</th><th>Word usable?</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>delay</code></td><td>The callback arrives 0.5–2.5s late; the acknowledgement can stall too</td><td class="counts">Yes</td></tr>
+    <tr><td><code>delay</code></td><td>The callback arrives 0.5–2.5s late, up to twice that the longer a team has been running; the acknowledgement can stall too</td><td class="counts">Yes</td></tr>
     <tr><td><code>slow_burst</code></td><td>Callback only: the real fragment, after several stacked pauses</td><td class="counts">Yes</td></tr>
     <tr><td><code>token_drain</code></td><td>Callback only: the real fragment, and 1–3 extra quota silently gone</td><td class="counts">Yes</td></tr>
     <tr><td><code>out_of_order</code></td><td>Callback only: a genuine fragment, but always from the tail of the text</td><td class="counts">Yes</td></tr>

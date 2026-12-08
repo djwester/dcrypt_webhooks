@@ -79,7 +79,7 @@ Words are served at random, so this is a coupon-collector problem: expect to
 need several times more requests than there are words. Measured against the
 live deployment with a 76-word narrative at the default 55% chaos rate, a
 working client took **880 requests and 46 re-authentications** — roughly 12
-requests per word. Tune `TOKEN_LIMIT` if that is more grinding than you want
+requests per word. That figure was measured against the earlier synchronous API and has not been re-measured with callbacks. Tune `TOKEN_LIMIT` if that is more grinding than you want
 for your session length.
 
 Coverage alone is not the whole cost. Because `reverse_text` and
@@ -92,7 +92,7 @@ until request 880.
 
 ## The chaos catalogue
 
-Roughly 55% of acknowledgements and 55% of callbacks misbehave, rolled independently. Twelve events, all of them things
+Roughly 55% of acknowledgements and 55% of callbacks misbehave, rolled independently. Because the two rolls are independent, roughly 80% of requests meet some chaos at the default rate (1 - 0.45 x 0.45 is about 0.8), and an `error_code` acknowledgement skips the callback roll. Twelve events, all of them things
 that happen to real distributed systems:
 
 | Event | What the client sees |
@@ -330,7 +330,8 @@ Some things learned from running this live:
 - **Pick the narrative for length.** Words drive difficulty far more than
   chaos rate does; the coupon-collector effect means doubling the word count
   roughly doubles the grind. 40–80 words suits a few hours.
-- **`CHAOS_RATE` is the difficulty dial**, and it is safe to change mid-event —
+- **`CHAOS_RATE` is the difficulty dial** (it sets the chance for the
+  acknowledgement and for the callback separately), and it is safe to change mid-event —
   it is read per request, so no restart is needed. Drop it if the room is
   stuck.
 - **Put `/docs` on the screen during the briefing.** The chaos catalogue is
@@ -348,7 +349,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-251 tests, roughly a second to run. They cover:
+251 tests, a few seconds to run. They cover:
 
 - **Auth** — name validation (including the XSS and blank-name payloads that
   the rules exist to block), token reuse, re-auth preserving progress, the

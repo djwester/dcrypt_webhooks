@@ -117,7 +117,7 @@ paths:
         costs one unit of quota, including the ones chaos ruins.**
 
         **Chaos events** fire on roughly 55% of acknowledgements and,
-        separately, on roughly 55% of callbacks. Unless noted, a row describes
+        separately, on roughly 55% of callbacks. Because the two rolls are independent, roughly 80% of requests meet some chaos at the default rate (1 - 0.45 x 0.45 is about 0.8), and an `error_code` acknowledgement skips the callback roll. Unless noted, a row describes
         what arrives at your callback. The acknowledgement can suffer `delay`,
         `malformed_json`, `broken_json`, `html_injection`, `empty_response` and
         `error_code`. `error_code` only happens on the acknowledgement, and no
@@ -509,7 +509,7 @@ components:
           description: Distinct words delivered intact — this is the progress metric
         requests_ok:
           type: integer
-          description: Fragment calls that returned a usable word
+          description: Requests whose callback carried a genuine word (counted when the callback is scheduled)
         submissions:
           type: integer
           description: Scored `/validate` attempts
