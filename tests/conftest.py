@@ -140,9 +140,9 @@ def force_chaos(monkeypatch, kind=None, *, ack=None, fragment_index=0):
 
     monkeypatch.setattr(api.random, "choice", choice)
     if kind is None:
-        monkeypatch.setattr(api, "roll_callback_chaos", lambda team: None, raising=False)
+        monkeypatch.setattr(api, "roll_callback_chaos", lambda team: None)
     if ack is None:
-        monkeypatch.setattr(api, "roll_ack_chaos", lambda team: None, raising=False)
+        monkeypatch.setattr(api, "roll_ack_chaos", lambda team: None)
 
 
 def no_chaos(monkeypatch):

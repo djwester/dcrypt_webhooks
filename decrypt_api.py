@@ -377,6 +377,22 @@ def build_callback(team: str, request_id: str, kind) -> tuple:
     return wait, callback_content(team, request_id, kind)
 
 
+async def apply_ack_chaos(team: str):
+    kind = roll_ack_chaos(team)
+
+    if kind == "delay":
+        await asyncio.sleep(random.uniform(0.5, 2.5) * chaos_scale(team))
+    elif kind == "error_code":
+        raise HTTPException(
+            status_code=random.choice([418, 429, 500, 504]),
+            detail="Chaos error event triggered",
+        )
+    elif kind in RAW_BODIES:
+        return PlainTextResponse(RAW_BODIES[kind], media_type="application/json")
+
+    return None
+
+
 async def send_callback(url: str, request_id: str, content: str) -> None:
     try:
         await HTTP_CLIENT.post(
@@ -451,10 +467,14 @@ async def get_fragment(
     url = parse_callback(callback)
     token_data["remaining"] -= 1
 
+    override = await apply_ack_chaos(team)
     request_id = str(uuid.uuid4())
     kind = roll_callback_chaos(team)
     wait, content = build_callback(team, request_id, kind)
     schedule_callback(url, request_id, content, wait)
+
+    if override is not None:
+        return override
     return JSONResponse({"request_id": request_id, "status": "accepted"}, status_code=202)
 
 
