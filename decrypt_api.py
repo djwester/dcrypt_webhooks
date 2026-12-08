@@ -235,8 +235,9 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         task.cancel()
-        await HTTP_CLIENT.aclose()
+        await cancel_pending_callbacks()
         save_state()
+        await HTTP_CLIENT.aclose()
 
 
 app = FastAPI(title="Decrypt the Narrative API", lifespan=lifespan)
@@ -415,6 +416,13 @@ def schedule_callback(url: str, request_id: str, content: str, wait: float) -> N
     task.add_done_callback(PENDING_CALLBACKS.discard)
 
 
+async def cancel_pending_callbacks() -> None:
+    pending = list(PENDING_CALLBACKS)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+
 # -------------------------------------------------------------
 # Auth
 # -------------------------------------------------------------
@@ -465,6 +473,11 @@ async def get_fragment(
     """Accept a fragment request and deliver the word to the callback."""
     token_data = validate_token(team, token)
     url = parse_callback(callback)
+    if len(PENDING_CALLBACKS) >= MAX_PENDING_CALLBACKS:
+        raise HTTPException(
+            status_code=503,
+            detail="Too many callbacks in flight. Try again shortly.",
+        )
     token_data["remaining"] -= 1
 
     override = await apply_ack_chaos(team)

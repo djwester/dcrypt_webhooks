@@ -316,6 +316,7 @@ def test_chaos_rate_one_rolls_chaos_every_call(client, auth, api_mod, monkeypatc
     monkeypatch.setattr(api_mod, "CHAOS_RATE", 1.0)
     monkeypatch.setattr(api_mod, "TOKEN_LIMIT", 100)
     monkeypatch.setattr(api_mod.random, "randint", lambda a, b: a)
+    monkeypatch.setattr(api_mod.random, "uniform", lambda a, b: 0.0)
     headers, _ = auth()
 
     for _ in range(10):
