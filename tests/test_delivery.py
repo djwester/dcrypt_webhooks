@@ -70,13 +70,22 @@ def test_in_flight_cap_returns_503_without_billing(client, auth, api_mod, monkey
     assert api_mod.TEAM_TOKENS["team-alpha"]["remaining"] == start
 
 
-def test_shutdown_cancels_pending_callbacks(api_mod, monkeypatch):
+def test_shutdown_cancels_pending_callbacks_before_closing_the_client(api_mod, monkeypatch):
     no_chaos(monkeypatch)
     monkeypatch.setattr(api_mod, "CALLBACK_DELAY", (60.0, 60.0))
+    original = api_mod.cancel_pending_callbacks
+    observed = {}
+
+    async def spy():
+        observed["pending"] = len(api_mod.PENDING_CALLBACKS)
+        observed["client_closed"] = api_mod.HTTP_CLIENT.is_closed
+        await original()
+
+    monkeypatch.setattr(api_mod, "cancel_pending_callbacks", spy)
 
     with TestClient(api_mod.app) as local:
         token = local.post("/auth", headers={"team": "solo"}).json()["token"]
         pull(local, {"team": "solo", "token": token})
-        assert len(api_mod.PENDING_CALLBACKS) == 1
 
+    assert observed == {"pending": 1, "client_closed": False}
     assert len(api_mod.PENDING_CALLBACKS) == 0
