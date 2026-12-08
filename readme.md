@@ -357,10 +357,11 @@ pytest
   seeded RNG: what it returns, that it costs quota, and whether it credits
   coverage. `test_catalogue_matches_implementation` fails if a thirteenth is
   added without documenting it.
-- **Callbacks** — the acknowledgement shape and its chaos
-  ([`test_ack.py`](tests/test_ack.py)), callback header validation and the
-  in-flight cap ([`test_callback.py`](tests/test_callback.py)), and delivery
-  itself ([`test_delivery.py`](tests/test_delivery.py)).
+- **Callbacks** — header validation
+  ([`test_fragment.py`](tests/test_fragment.py)), the acknowledgement and its
+  chaos ([`test_ack.py`](tests/test_ack.py)), the callback body and its chaos
+  ([`test_callback.py`](tests/test_callback.py)), and the sender, in-flight cap
+  and shutdown ([`test_delivery.py`](tests/test_delivery.py)).
 - **Scoring** — the coverage gate, that being told "not yet" is free but a real
   attempt costs, normalisation across case and punctuation, and that word
   order still matters.
