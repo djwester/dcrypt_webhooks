@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 from fastapi.routing import APIRoute
-from conftest import drain, no_chaos, pull
+from conftest import drain, force_chaos, no_chaos, pull
 
 SPEC_PATH = Path(__file__).resolve().parent.parent / "openapi.yaml"
 
@@ -118,13 +118,22 @@ def test_validate_success_matches_spec(client, auth, spec, fully_covered, narrat
     assert set(body) == required_fields(spec, "/validate", "post")
 
 
+def callback_body_schema(spec):
+    operation = spec["paths"]["/fragment"]["get"]
+    callback = operation["callbacks"]["fragmentDelivery"]["{$request.header.callback}"]
+    return callback["post"]["requestBody"]["content"]["application/json"]["schema"]
+
+
 def test_ack_schema_matches_a_real_ack(client, auth, spec, monkeypatch):
     no_chaos(monkeypatch)
     headers, _ = auth()
     body = pull(client, headers).json()
 
-    ack = resolve(spec, "#/components/schemas/AckResponse")
+    response = spec["paths"]["/fragment"]["get"]["responses"]["202"]
+    ref = response["content"]["application/json"]["schema"]["$ref"]
+    ack = resolve(spec, ref)
     assert set(body) == set(ack["required"])
+    assert body["status"] in ack["properties"]["status"]["enum"]
 
 
 def test_callback_schema_matches_a_real_callback(client, auth, spec, callbacks, monkeypatch):
@@ -132,10 +141,25 @@ def test_callback_schema_matches_a_real_callback(client, auth, spec, callbacks, 
     headers, _ = auth()
     pull(client, headers)
     drain(client)
+    assert len(callbacks) == 1
     body = json.loads(callbacks[0]["content"])
 
-    callback = resolve(spec, "#/components/schemas/CallbackFragment")
-    assert set(body) == set(callback["required"])
+    plain = resolve(spec, callback_body_schema(spec)["oneOf"][0]["$ref"])
+    assert set(body) == set(plain["required"])
+
+
+def test_duplicate_callback_matches_the_documented_branch(client, auth, spec, callbacks, monkeypatch):
+    force_chaos(monkeypatch, "duplicate_fragment")
+    headers, _ = auth()
+    pull(client, headers)
+    drain(client)
+    assert len(callbacks) == 1
+    body = json.loads(callbacks[0]["content"])
+
+    branch = callback_body_schema(spec)["oneOf"][1]
+    assert set(body) == set(branch["required"])
+    fragment = resolve(spec, branch["properties"]["fragments"]["items"]["$ref"])
+    assert set(body["fragments"][0]) == set(fragment["required"])
 
 
 def test_recent_chaos_enum_is_complete(spec, api_mod):

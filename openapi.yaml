@@ -125,22 +125,23 @@ paths:
 
         | Event | What you get |
         |---|---|
-        | `delay` | The real fragment, 0.5–5s late |
-        | `slow_burst` | The real fragment after several stacked pauses |
-        | `token_drain` | The real fragment, minus an extra 1–3 quota |
-        | `malformed_json` | `200` with a truncated body that will not parse |
-        | `broken_json` | `200` with a body that was never JSON |
-        | `html_injection` | `200` with an HTML error page, `Content-Type: application/json` |
-        | `empty_response` | `200` with `{}` |
-        | `error_code` | `418`, `429`, `500` or `504` |
-        | `duplicate_fragment` | `{"fragments": [x, x]}` — a different shape entirely |
-        | `out_of_order` | A genuine fragment, but from the tail of the text |
-        | `reverse_text` | A fragment whose `word` is reversed |
-        | `unicode_garble` | A fragment whose `word` has junk appended |
+        | `delay` | The callback arrives 0.5–2.5s late, scaled up to 2x the longer you run; the acknowledgement can stall for the same range |
+        | `slow_burst` | Callback only: the real fragment after several stacked pauses |
+        | `token_drain` | Callback only: the real fragment, minus an extra 1–3 quota |
+        | `malformed_json` | A truncated body that will not parse (acknowledgement: `200`; callback: the `POST` body) |
+        | `broken_json` | A body that was never JSON (acknowledgement and callback) |
+        | `html_injection` | An HTML error page labelled as JSON (acknowledgement and callback) |
+        | `empty_response` | `{}` (acknowledgement: `200`; callback: the `POST` body) |
+        | `error_code` | Acknowledgement only: `418`, `429`, `500` or `504`, and no callback follows |
+        | `duplicate_fragment` | Callback only: `{"request_id": ..., "fragments": [x, x]}`, a different shape entirely |
+        | `out_of_order` | Callback only: a genuine fragment, but from the tail of the text |
+        | `reverse_text` | Callback only: a fragment whose `word` is reversed |
+        | `unicode_garble` | Callback only: a fragment whose `word` has junk appended |
 
         **Which responses actually count**
 
-        Only words that reach you *intact* advance your coverage. `delay`,
+        Only words that reach you *intact* via the callback advance your
+        coverage. `delay`,
         `slow_burst`, `token_drain`, `duplicate_fragment` and `out_of_order`
         deliver genuine words, so they count. `reverse_text` and
         `unicode_garble` are corrupted, so they do not — and neither does any
@@ -177,10 +178,11 @@ paths:
         "200":
           description: |
             A chaos-damaged acknowledgement: `{}`, truncated JSON, or an HTML
-            document served as JSON. The callback is still sent.
+            document served as JSON. The body may not be JSON at all. The
+            callback is still sent.
           content:
             application/json:
-              schema: { type: object }
+              schema: {}
               example: {}
         "400":
           description: Missing `team`, `token` or `callback` header, or an invalid callback URL
@@ -259,9 +261,23 @@ paths:
                   required: true
                   schema: { type: string, format: uuid }
               requestBody:
+                required: true
+                description: |
+                  Usually a single fragment. Chaos can instead send the
+                  duplicated shape below, `{}`, or a body that is not JSON.
                 content:
                   application/json:
-                    schema: { $ref: "#/components/schemas/CallbackFragment" }
+                    schema:
+                      oneOf:
+                        - $ref: "#/components/schemas/CallbackFragment"
+                        - type: object
+                          title: Duplicated fragments
+                          required: [request_id, fragments]
+                          properties:
+                            request_id: { type: string, format: uuid }
+                            fragments:
+                              type: array
+                              items: { $ref: "#/components/schemas/Fragment" }
               responses:
                 "200":
                   description: Ignored
