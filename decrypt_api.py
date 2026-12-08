@@ -91,6 +91,24 @@ CHAOS_TYPES = [
     "out_of_order",
 ]
 
+ACK_CHAOS_TYPES = [
+    "delay",
+    "malformed_json",
+    "broken_json",
+    "error_code",
+    "empty_response",
+    "html_injection",
+]
+
+CALLBACK_CHAOS_TYPES = [kind for kind in CHAOS_TYPES if kind != "error_code"]
+
+RAW_BODIES = {
+    "malformed_json": '{"word": "spl1t", "pos":',
+    "broken_json": "{not valid json at all",
+    "html_injection": "<html><body><h1>Error</h1></body></html>",
+    "empty_response": "{}",
+}
+
 # -------------------------------------------------------------
 # State stores
 # -------------------------------------------------------------
@@ -294,91 +312,69 @@ def parse_callback(url):
 # -------------------------------------------------------------
 # Chaos
 # -------------------------------------------------------------
-async def chaos_roll(team: str):
-    """Inject controlled chaos into /fragment requests.
+def chaos_scale(team: str) -> float:
+    elapsed_minutes = (current_time() - team_record(team)["start_time"]) / 60
+    return min(1 + (elapsed_minutes * 0.1), 2.0)
 
-    Returns a response body to send back, or None to fall through to a normal
-    fragment (which is what the purely time- and quota-based events do).
-    """
+
+def roll_chaos(team: str, pool: list):
     if random.random() >= CHAOS_RATE:
         return None
 
-    chaos_type = random.choice(CHAOS_TYPES)
+    chaos_type = random.choice(pool)
     event = {"ts": current_time(), "type": chaos_type, "team": team}
     CHAOS_EVENTS.setdefault(team, []).append({"ts": event["ts"], "type": chaos_type})
     RECENT_CHAOS.append(event)
+    return chaos_type
 
-    elapsed_minutes = (current_time() - team_record(team)["start_time"]) / 60
-    scale = min(1 + (elapsed_minutes * 0.1), 2.0)
 
-    # --- Delay ---
-    if chaos_type == "delay":
-        await asyncio.sleep(random.uniform(0.5, 2.5) * scale)
-        return None
+def roll_callback_chaos(team: str):
+    return roll_chaos(team, CALLBACK_CHAOS_TYPES)
 
-    # --- Malformed JSON ---
-    if chaos_type == "malformed_json":
-        return PlainTextResponse('{"word": "spl1t", "pos":', media_type="application/json")
 
-    # --- Broken JSON ---
-    if chaos_type == "broken_json":
-        return PlainTextResponse("{not valid json at all", media_type="application/json")
+def roll_ack_chaos(team: str):
+    return roll_chaos(team, ACK_CHAOS_TYPES)
 
-    # --- Error Code ---
-    if chaos_type == "error_code":
-        raise HTTPException(
-            status_code=random.choice([418, 429, 500, 504]),
-            detail="Chaos error event triggered",
-        )
 
-    # --- Duplicate Fragment (the word itself is genuine, so it counts) ---
-    if chaos_type == "duplicate_fragment":
-        frag = random.choice(FRAGMENTS)
-        mark_seen(team, [frag["position"]])
-        return {"fragments": [frag, frag]}
+def drain_quota(team: str) -> None:
+    token_data = TEAM_TOKENS.get(team)
+    if token_data:
+        token_data["remaining"] = max(0, token_data["remaining"] - random.randint(1, 3))
 
-    # --- Empty Response ---
-    if chaos_type == "empty_response":
-        return {}
 
-    # --- HTML Injection ---
-    if chaos_type == "html_injection":
-        return PlainTextResponse(
-            "<html><body><h1>Error</h1></body></html>", media_type="application/json"
-        )
+def callback_fragment(team: str, kind) -> dict:
+    pool = FRAGMENTS[-10:] if kind == "out_of_order" else FRAGMENTS
+    frag = dict(random.choice(pool))
 
-    # --- Slow Burst ---
-    if chaos_type == "slow_burst":
-        for _ in range(random.randint(3, 6)):
-            await asyncio.sleep(random.uniform(0.3, 1.0))
-        return None
-
-    # --- Token Drain ---
-    if chaos_type == "token_drain":
-        token_data = TEAM_TOKENS.get(team)
-        if token_data:
-            token_data["remaining"] = max(0, token_data["remaining"] - random.randint(1, 3))
-        return None
-
-    # --- Reverse Text (corrupted, so it does not count as seen) ---
-    if chaos_type == "reverse_text":
-        frag = dict(random.choice(FRAGMENTS))
+    if kind == "reverse_text":
         frag["word"] = frag["word"][::-1]
         return frag
 
-    # --- Unicode Garble (corrupted, so it does not count as seen) ---
-    if chaos_type == "unicode_garble":
-        frag = dict(random.choice(FRAGMENTS))
+    if kind == "unicode_garble":
         frag["word"] = frag["word"] + random.choice(["μΩλ", "Ʃ∂∆", "☠️"])
         return frag
 
-    # --- Out of Order (genuine word from the tail of the text) ---
-    if chaos_type == "out_of_order":
-        frag = random.choice(FRAGMENTS[-10:])
-        mark_seen(team, [frag["position"]])
-        return frag
+    mark_seen(team, [frag["position"]])
+    if kind == "duplicate_fragment":
+        return {"fragments": [frag, frag]}
+    return frag
 
-    return None
+
+def callback_content(team: str, request_id: str, kind) -> str:
+    if kind in RAW_BODIES:
+        return RAW_BODIES[kind]
+    return json.dumps({"request_id": request_id, **callback_fragment(team, kind)})
+
+
+def build_callback(team: str, request_id: str, kind) -> tuple:
+    wait = random.uniform(*CALLBACK_DELAY)
+    if kind == "delay":
+        wait += random.uniform(0.5, 2.5) * chaos_scale(team)
+    elif kind == "slow_burst":
+        wait += sum(random.uniform(0.3, 1.0) for _ in range(random.randint(3, 6)))
+    elif kind == "token_drain":
+        drain_quota(team)
+    return wait, callback_content(team, request_id, kind)
 
 
 async def send_callback(url: str, request_id: str, content: str) -> None:
@@ -456,10 +452,9 @@ async def get_fragment(
     token_data["remaining"] -= 1
 
     request_id = str(uuid.uuid4())
-    fragment = random.choice(FRAGMENTS)
-    mark_seen(team, [fragment["position"]])
-    content = json.dumps({"request_id": request_id, **fragment})
-    schedule_callback(url, request_id, content, random.uniform(*CALLBACK_DELAY))
+    kind = roll_callback_chaos(team)
+    wait, content = build_callback(team, request_id, kind)
+    schedule_callback(url, request_id, content, wait)
     return JSONResponse({"request_id": request_id, "status": "accepted"}, status_code=202)
 
 

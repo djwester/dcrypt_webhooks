@@ -104,7 +104,10 @@ def pull(client, headers, callback=DEFAULT_CALLBACK):
 
 
 async def _drain():
-    await asyncio.gather(*list(api.PENDING_CALLBACKS), return_exceptions=True)
+    results = await asyncio.gather(*list(api.PENDING_CALLBACKS), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 def drain(client):
@@ -121,20 +124,25 @@ def capture_waits(monkeypatch):
     return waits
 
 
-def force_chaos(monkeypatch, kind, *, fragment_index=0):
-    """Pin the RNG so a specific chaos event fires with no real sleeping."""
+def force_chaos(monkeypatch, kind=None, *, ack=None, fragment_index=0):
     monkeypatch.setattr(api.random, "random", lambda: 0.0)
     monkeypatch.setattr(api.random, "uniform", lambda a, b: 0.0)
     monkeypatch.setattr(api.random, "randint", lambda a, b: a)
 
     def choice(seq):
-        if seq is api.CHAOS_TYPES:
+        if seq is api.CALLBACK_CHAOS_TYPES:
             return kind
+        if seq is api.ACK_CHAOS_TYPES:
+            return ack
         if seq is api.FRAGMENTS:
             return api.FRAGMENTS[fragment_index]
         return seq[0]
 
     monkeypatch.setattr(api.random, "choice", choice)
+    if kind is None:
+        monkeypatch.setattr(api, "roll_callback_chaos", lambda team: None, raising=False)
+    if ack is None:
+        monkeypatch.setattr(api, "roll_ack_chaos", lambda team: None, raising=False)
 
 
 def no_chaos(monkeypatch):
