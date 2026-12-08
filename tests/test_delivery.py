@@ -1,5 +1,6 @@
 """The real sender, failure handling, the in-flight cap and shutdown."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -114,3 +115,31 @@ def test_error_code_ack_releases_its_cap_slot(client, auth, api_mod, monkeypatch
     pull(client, headers)
 
     assert api_mod.ACKS_IN_FLIGHT == 0
+
+
+def test_slow_receiver_is_cut_off_by_a_total_deadline(client, auth, api_mod, monkeypatch, capsys):
+    no_chaos(monkeypatch)
+    monkeypatch.setattr(api_mod, "CALLBACK_TIMEOUT", 0.05)
+
+    async def handler(request):
+        await asyncio.sleep(5)
+        return httpx.Response(204)
+
+    use_real_sender(monkeypatch, api_mod, handler)
+    headers, _ = auth()
+
+    assert pull(client, headers).status_code == 202
+    drain(client)
+
+    assert "[callback]" in capsys.readouterr().out
+
+
+def test_unencodable_hostname_is_logged_not_raised(client, auth, api_mod, monkeypatch, capsys):
+    no_chaos(monkeypatch)
+    monkeypatch.setattr(api_mod, "send_callback", REAL_SEND_CALLBACK)
+    headers, _ = auth()
+
+    assert pull(client, headers, callback="http://xn--zz.com/").status_code == 202
+    drain(client)
+
+    assert "[callback]" in capsys.readouterr().out

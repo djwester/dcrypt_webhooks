@@ -230,7 +230,11 @@ async def lifespan(app: FastAPI):
         print("[config] NARRATIVE_TEXT is unset — serving the placeholder narrative")
     print(f"[config] narrative={len(WORDS)} words fingerprint={TEXT_FINGERPRINT}")
     load_state()
-    HTTP_CLIENT = httpx.AsyncClient(timeout=CALLBACK_TIMEOUT, follow_redirects=False)
+    HTTP_CLIENT = httpx.AsyncClient(
+        timeout=CALLBACK_TIMEOUT,
+        follow_redirects=False,
+        limits=httpx.Limits(max_connections=MAX_PENDING_CALLBACKS),
+    )
     task = asyncio.create_task(housekeeping())
     try:
         yield
@@ -395,15 +399,24 @@ async def apply_ack_chaos(team: str):
     return None
 
 
+async def post_callback(url: str, request_id: str, content: str) -> None:
+    async with HTTP_CLIENT.stream(
+        "POST",
+        url,
+        content=content,
+        headers={"Content-Type": "application/json", "X-Request-Id": request_id},
+    ):
+        pass
+
+
 async def send_callback(url: str, request_id: str, content: str) -> None:
     try:
-        await HTTP_CLIENT.post(
-            url,
-            content=content,
-            headers={"Content-Type": "application/json", "X-Request-Id": request_id},
+        await asyncio.wait_for(
+            post_callback(url, request_id, content),
+            timeout=CALLBACK_TIMEOUT,
         )
-    except (httpx.HTTPError, httpx.InvalidURL) as exc:
-        print(f"[callback] {request_id} to {url} failed: {exc}")
+    except (asyncio.TimeoutError, httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+        print(f"[callback] {request_id} to {url} failed: {exc!r}")
 
 
 async def deliver_callback(url: str, request_id: str, content: str, wait: float) -> None:
